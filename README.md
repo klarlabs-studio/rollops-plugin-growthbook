@@ -18,10 +18,9 @@ workflow have been qualified together.
 The current candidate uses a native draft based on the live revision. Prepare
 it before creating the Rollops plan and complete any required approval before
 planning. Create a fresh plan if the live feature or eligible drafts change.
-GrowthBook's normal draft creation endpoint bases new drafts on the current live
-revision. A continuous multi-stage rollout therefore still needs a supported
-way to prepare and approve each stage before planning. The local conformance
-fixture seeds that revision graph directly.
+A continuous multi-stage rollout still needs a supported way to approve each
+stage against its exact parent before planning. The local conformance fixture
+seeds that revision graph directly.
 
 ## Configuration
 
@@ -31,6 +30,11 @@ Set these variables in the plugin process environment.
 | --- | --- |
 | `GROWTHBOOK_API_URL` | HTTPS base URL for the patched backend. Numeric loopback HTTP is supported for local tests. |
 | `GROWTHBOOK_TOKEN` | API key with permission to read and publish the selected feature. |
+
+In the Rollops process environment, include both variable names in
+`ROLLOPS_PLUGIN_ALLOWED_ENV` and the backend's exact host and port in
+`ROLLOPS_PLUGIN_ALLOWED_HOSTS`. For an HTTPS endpoint without an explicit port,
+allow-list its host with port 443.
 
 Run `make build` and `make checksum` to build a local binary and calculate its
 SHA-256 pin. Use `make test` for the Go race tests. The opt-in conformance test
