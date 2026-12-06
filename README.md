@@ -15,12 +15,16 @@ transactions and GrowthBook's scheduled jobs enabled for SDK cache refresh.
 Keep the provider out of production until the GrowthBook backend and rollout
 workflow have been qualified together.
 
-The current candidate uses a native draft based on the live revision. Prepare
-it before creating the Rollops plan and complete any required approval before
-planning. Create a fresh plan if the live feature or eligible drafts change.
-A continuous multi-stage rollout still needs a supported way to approve each
-stage against its exact parent before planning. The local conformance fixture
-seeds that revision graph directly.
+Prepare native drafts before creating the Rollops plan. The patched GrowthBook
+draft API accepts `forkFromVersion` to prepare a later stage against an
+earlier stage. When increasing a rollout rule to full coverage, include
+`type: "rollout"` in the rule update to preserve its bucketing settings.
+
+The local conformance fixture creates the complete draft chain through the
+GrowthBook API. With mandatory reviews and strict rebase enabled, GrowthBook
+requires the next stage to be re-approved after its parent becomes live.
+Create a fresh Rollops plan after re-approval. Continuous pre-approved
+rollouts still require approval of the exact proposed parent.
 
 ## Configuration
 
