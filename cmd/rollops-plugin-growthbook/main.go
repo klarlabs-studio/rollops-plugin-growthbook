@@ -1,6 +1,4 @@
-// Command rollops-plugin-growthbook is a Rollops feature-flag provider plugin
-// backed by GrowthBook. Build it, pin its sha256, and point a rollout's
-// featureFlags.plugin at the binary.
+// Command rollops-plugin-growthbook serves the reviewed GrowthBook v1 provider.
 package main
 
 import (
@@ -15,12 +13,18 @@ import (
 var version = "dev"
 
 func main() {
+	provider := growthbook.FromEnv()
+	host, err := provider.NetworkHost()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	safety := plugin.Safety{
-		NetworkHosts: []string{"api.growthbook.io:443"},
+		NetworkHosts: []string{host},
 		EnvVars:      []string{"GROWTHBOOK_API_URL", "GROWTHBOOK_TOKEN"},
 		RiskClass:    plugin.RiskActive,
 	}
-	if err := plugin.ServeFlagProvider("klarlabs/growthbook", version, growthbook.FromEnv(), safety); err != nil {
+	if err := plugin.ServeReviewedFlagProvider("klarlabs/growthbook", version, provider, safety); err != nil {
 		fmt.Fprintln(os.Stderr, "rollops-plugin-growthbook:", err)
 		os.Exit(1)
 	}

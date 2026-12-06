@@ -13,7 +13,7 @@ test:
 vet:
 	go vet ./...
 
-# checksum prints the sha256 to paste into a rollout's featureFlags.sha256.
+# checksum prints the binary's SHA-256 pin for Rollops.
 checksum: build
 	shasum -a 256 bin/$(BIN)
 

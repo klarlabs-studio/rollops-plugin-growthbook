@@ -1,46 +1,40 @@
 # rollops-plugin-growthbook
 
-A [Rollops](https://github.com/klarlabs-studio/rollops) feature-flag provider
-plugin backed by [GrowthBook](https://www.growthbook.io/). It drives a feature's
-enabled state and a single rollout rule's coverage to track a Rollops canary in
-lockstep — as a rollout steps 10% → 50% → 100%, the flag's coverage follows
-(0.1 → 0.5 → 1.0).
+A reviewed feature-flag provider for the [Rollops](https://github.com/klarlabs-studio/rollops)
+v1 plugin contract. It inspects the enabled state and percentage of a boolean
+GrowthBook feature in one environment. A reviewed update compares the Rollops
+revision with the server's view of the live feature and eligible drafts, then
+publishes the unique draft that matches the requested exposure. Retrying an
+accepted request returns its original receipt.
 
-## How it works
+## Development status
 
-Rollops calls the plugin per progressive step (and/or on promote) with the flag
-key, the target environment, and the current traffic percentage. The plugin
-POSTs a per-environment update so the environment is enabled/disabled and
-carries one `rollout` rule whose `coverage` equals the percentage. GrowthBook
-merges the per-environment patch, leaving other environments untouched.
+This provider requires the companion reviewed-publication patch on a
+self-hosted GrowthBook backend. The backend needs a MongoDB replica set for
+transactions and GrowthBook's scheduled jobs enabled for SDK cache refresh.
+Keep the provider out of production until the GrowthBook backend and rollout
+workflow have been qualified together.
+
+The current candidate uses a native draft based on the live revision. Prepare
+it before creating the Rollops plan and complete any required approval before
+planning. Create a fresh plan if the live feature or eligible drafts change.
+GrowthBook's normal draft creation endpoint bases new drafts on the current live
+revision. A continuous multi-stage rollout therefore still needs a supported
+way to prepare and approve each stage before planning. The local conformance
+fixture seeds that revision graph directly.
 
 ## Configuration
 
-Credentials come from the plugin's own environment, never from the Rollops
-target spec:
+Set these variables in the plugin process environment.
 
-| Env var              | Required | Default                     | Description               |
-|----------------------|----------|-----------------------------|---------------------------|
-| `GROWTHBOOK_API_URL` | no       | `https://api.growthbook.io` | Base URL (self-hosted ok) |
-| `GROWTHBOOK_TOKEN`   | yes      | —                           | API secret (`Bearer`)     |
+| Variable | Description |
+| --- | --- |
+| `GROWTHBOOK_API_URL` | HTTPS base URL for the patched backend. Numeric loopback HTTP is supported for local tests. |
+| `GROWTHBOOK_TOKEN` | API key with permission to read and publish the selected feature. |
 
-## Install
-
-```sh
-rollops plugin install growthbook
-```
-
-Or build and pin manually with `make build` / `make checksum`, then wire into a
-rollout spec:
-
-```yaml
-featureFlags:
-  plugin: ~/.rollops/plugins/growthbook
-  sha256: <pin>
-  flag: checkout
-  environment: production
-  when: both
-```
+Run `make build` and `make checksum` to build a local binary and calculate its
+SHA-256 pin. Use `make test` for the Go race tests. The opt-in conformance test
+requires a disposable patched backend and a fresh fixture for each subtest.
 
 ## License
 

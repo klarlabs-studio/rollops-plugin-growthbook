@@ -1,84 +1,164 @@
-// Package growthbook is a Rollops feature-flag provider plugin backed by
-// GrowthBook's REST API. It drives a feature's enabled state and a single
-// rollout rule's coverage to match a rollout's progressive steps, so a
-// GrowthBook flag tracks a Rollops canary in lockstep.
+// Package growthbook serves reviewed Rollops feature flags using the GrowthBook API.
 package growthbook
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"strings"
+	"time"
 
 	"go.klarlabs.de/rollops/pkg/plugin"
 )
 
-// Provider talks to GrowthBook's REST API. BaseURL and Token come from the
-// plugin's environment (see Config); Environment is supplied per call by Rollops
-// as the GrowthBook environment id (e.g. "production").
+const requestTimeout = 15 * time.Second
+
+// Provider connects to a GrowthBook server with reviewed publication enabled.
 type Provider struct {
-	BaseURL string // e.g. https://api.growthbook.io
-	Token   string // API secret (Authorization: Bearer <secret>)
+	BaseURL string
+	Token   string
 	HTTP    *http.Client
 }
 
-func (p Provider) client() *http.Client {
-	if p.HTTP != nil {
-		return p.HTTP
-	}
-	return http.DefaultClient
+var _ plugin.ReviewedFlagProvider = Provider{}
+
+func (p Provider) InspectFlag(ctx context.Context, ref plugin.FlagRef) (plugin.FlagSnapshot, error) {
+	snapshot, _, err := p.request(ctx, http.MethodGet, ref, nil)
+	return snapshot, err
 }
 
-// ApplyFlag PATCHes the feature so the given environment is enabled/disabled and
-// carries one rollout rule whose coverage equals the percentage. GrowthBook
-// merges the per-environment patch, leaving other environments untouched.
-func (p Provider) ApplyFlag(ctx context.Context, c plugin.FlagChange) error {
+func (p Provider) ApplyReviewedFlag(ctx context.Context, update plugin.FlagUpdate) (plugin.FlagUpdateResult, error) {
+	expected, ok := strings.CutPrefix(update.ExpectedRevision, "sha256:")
+	if !ok {
+		return plugin.FlagUpdateResult{}, errors.New("growthbook: invalid reviewed revision")
+	}
+	body, err := json.Marshal(publication{
+		ExpectedRevision: expected,
+		RequestKey:       update.Key,
+		Enabled:          !update.Desired.Disabled,
+		Percentage:       update.Desired.Percentage,
+	})
+	if err != nil {
+		return plugin.FlagUpdateResult{}, err
+	}
+	snapshot, status, err := p.request(ctx, http.MethodPost, update.Ref, body)
+	if status == http.StatusConflict {
+		return plugin.FlagUpdateResult{Conflict: true}, nil
+	}
+	if err != nil {
+		return plugin.FlagUpdateResult{}, err
+	}
+	result := plugin.FlagUpdateResult{Snapshot: &snapshot}
+	if err := result.Validate(update.Desired); err != nil {
+		return plugin.FlagUpdateResult{}, err
+	}
+	if snapshot.Revision == update.ExpectedRevision {
+		return plugin.FlagUpdateResult{}, errors.New("growthbook: publication did not advance the revision")
+	}
+	return result, nil
+}
+
+type publication struct {
+	ExpectedRevision string `json:"expectedRevision"`
+	RequestKey       string `json:"requestKey"`
+	Enabled          bool   `json:"enabled"`
+	Percentage       int    `json:"percentage"`
+}
+
+type observation struct {
+	Revision   string `json:"revision"`
+	Enabled    *bool  `json:"enabled"`
+	Percentage *int   `json:"percentage"`
+}
+
+func (p Provider) request(ctx context.Context, method string, ref plugin.FlagRef, body []byte) (plugin.FlagSnapshot, int, error) {
+	base, err := p.baseURL()
+	if err != nil {
+		return plugin.FlagSnapshot{}, 0, err
+	}
+	if !pathSegment(ref.Flag) || !pathSegment(ref.Environment) {
+		return plugin.FlagSnapshot{}, 0, errors.New("growthbook: invalid flag or environment identifier")
+	}
 	if p.Token == "" {
-		return fmt.Errorf("growthbook: GROWTHBOOK_TOKEN is required")
+		return plugin.FlagSnapshot{}, 0, errors.New("growthbook: GROWTHBOOK_TOKEN is required")
 	}
-	rule := map[string]any{
-		"type":          "rollout",
-		"description":   "rollops canary",
-		"value":         "true",
-		"coverage":      float64(c.Percentage) / 100.0,
-		"hashAttribute": "id",
-		"enabled":       true,
-	}
-	body := map[string]any{
-		"environments": map[string]any{
-			c.Environment: map[string]any{
-				"enabled": !c.Disabled,
-				"rules":   []any{rule},
-			},
-		},
-	}
-	u := fmt.Sprintf("%s/api/v1/features/%s", p.BaseURL, url.PathEscape(c.Flag))
-	if err := p.do(ctx, http.MethodPost, u, body); err != nil {
-		return fmt.Errorf("growthbook: update feature %q: %w", c.Flag, err)
-	}
-	return nil
-}
-
-func (p Provider) do(ctx context.Context, method, u string, body any) error {
-	b, err := json.Marshal(body)
+	endpoint := base.JoinPath("api", "v2", "features", url.PathEscape(ref.Flag), "reviewed-publication", url.PathEscape(ref.Environment))
+	req, err := http.NewRequestWithContext(ctx, method, endpoint.String(), bytes.NewReader(body))
 	if err != nil {
-		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, method, u, bytes.NewReader(b))
-	if err != nil {
-		return err
+		return plugin.FlagSnapshot{}, 0, errors.New("growthbook: could not build request")
 	}
 	req.Header.Set("Authorization", "Bearer "+p.Token)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := p.client().Do(req)
+	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	client := http.Client{Timeout: requestTimeout}
+	if p.HTTP != nil {
+		client = *p.HTTP
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		if ctx.Err() != nil {
+			return plugin.FlagSnapshot{}, 0, ctx.Err()
+		}
+		return plugin.FlagSnapshot{}, 0, errors.New("growthbook: reviewed publication request failed")
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode >= 300 {
-		return fmt.Errorf("status %d", resp.StatusCode)
+
+	if resp.StatusCode != http.StatusOK {
+		return plugin.FlagSnapshot{}, resp.StatusCode, fmt.Errorf("growthbook: reviewed publication returned HTTP %d", resp.StatusCode)
 	}
-	return nil
+	var observed observation
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&observed); err != nil ||
+		observed.Enabled == nil || observed.Percentage == nil {
+		return plugin.FlagSnapshot{}, resp.StatusCode, errors.New("growthbook: invalid reviewed publication response")
+	}
+	snapshot := plugin.FlagSnapshot{
+		Revision: "sha256:" + observed.Revision,
+		Value:    plugin.FlagValue{Percentage: *observed.Percentage, Disabled: !*observed.Enabled},
+	}
+	return snapshot, resp.StatusCode, snapshot.Validate()
+}
+
+func pathSegment(value string) bool {
+	return value != "" && strings.TrimSpace(value) == value &&
+		value != "." && value != ".." && !strings.ContainsAny(value, "/\\")
+}
+
+func (p Provider) baseURL() (*url.URL, error) {
+	u, err := url.Parse(p.BaseURL)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("growthbook: GROWTHBOOK_API_URL must be a server URL without credentials, query, or fragment")
+	}
+	if u.Scheme == "https" {
+		return u, nil
+	}
+	if ip := net.ParseIP(u.Hostname()); u.Scheme == "http" && ip != nil && ip.IsLoopback() {
+		return u, nil
+	}
+	return nil, errors.New("growthbook: GROWTHBOOK_API_URL requires HTTPS or a loopback HTTP address")
+}
+
+// NetworkHost returns the configured destination for the plugin safety manifest.
+func (p Provider) NetworkHost() (string, error) {
+	u, err := p.baseURL()
+	if err != nil {
+		return "", err
+	}
+	port := u.Port()
+	if port == "" {
+		port = "443"
+		if u.Scheme == "http" {
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(u.Hostname(), port), nil
 }

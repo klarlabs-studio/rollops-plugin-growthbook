@@ -1,9 +1,8 @@
 package growthbook
 
 import (
-	"context"
 	"encoding/json"
-	"io"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,70 +11,75 @@ import (
 	"go.klarlabs.de/rollops/pkg/plugin"
 )
 
-func TestApplyFlag_PatchesEnvironmentRule(t *testing.T) {
-	var path string
-	var body map[string]any
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path = r.URL.Path
-		b, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(b, &body)
-		w.WriteHeader(200)
+func TestReviewedPublicationWire(t *testing.T) {
+	live := strings.Repeat("a", 64)
+	landed := strings.Repeat("b", 64)
+	key := "sha256:" + strings.Repeat("c", 64)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/growthbook/api/v2/features/checkout/reviewed-publication/production" || r.Header.Get("Authorization") != "Bearer fixture" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			_, _ = fmt.Fprintf(w, `{"revision":%q,"enabled":false,"percentage":0}`, live)
+		case http.MethodPost:
+			var body struct {
+				ExpectedRevision string `json:"expectedRevision"`
+				RequestKey       string `json:"requestKey"`
+				Enabled          bool   `json:"enabled"`
+				Percentage       int    `json:"percentage"`
+			}
+			decoder := json.NewDecoder(r.Body)
+			decoder.DisallowUnknownFields()
+			if err := decoder.Decode(&body); err != nil || body.ExpectedRevision != live || body.RequestKey != key || !body.Enabled || body.Percentage != 40 {
+				t.Errorf("unexpected POST body %+v (%v)", body, err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"revision":%q,"enabled":true,"percentage":40,"version":2}`, landed)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
 	}))
-	defer srv.Close()
+	t.Cleanup(server.Close)
 
-	p := Provider{BaseURL: srv.URL, Token: "sec", HTTP: srv.Client()}
-	if err := p.ApplyFlag(context.Background(), plugin.FlagChange{Flag: "checkout", Environment: "production", Percentage: 40}); err != nil {
-		t.Fatalf("ApplyFlag: %v", err)
+	p := Provider{BaseURL: server.URL + "/growthbook", Token: "fixture", HTTP: server.Client()}
+	ref := plugin.FlagRef{Flag: "checkout", Environment: "production"}
+	before, err := p.InspectFlag(t.Context(), ref)
+	if err != nil || before.Revision != "sha256:"+live || !before.Value.Disabled {
+		t.Fatalf("inspect got %+v, %v", before, err)
 	}
-	if !strings.HasSuffix(path, "/api/v1/features/checkout") {
-		t.Errorf("wrong path: %s", path)
-	}
-	envs, _ := body["environments"].(map[string]any)
-	prod, _ := envs["production"].(map[string]any)
-	if prod["enabled"] != true {
-		t.Errorf("enabled = %v, want true", prod["enabled"])
-	}
-	rules, _ := prod["rules"].([]any)
-	r0, _ := rules[0].(map[string]any)
-	if r0["type"] != "rollout" || r0["coverage"].(float64) != 0.4 {
-		t.Errorf("rule = %v, want rollout coverage 0.4", r0)
+	desired := plugin.FlagValue{Percentage: 40}
+	result, err := p.ApplyReviewedFlag(t.Context(), plugin.FlagUpdate{
+		Ref: ref, ExpectedRevision: before.Revision, Key: key, Desired: desired,
+	})
+	if err != nil || result.Snapshot == nil || result.Snapshot.Revision != "sha256:"+landed || result.Snapshot.Value != desired {
+		t.Fatalf("publication got %+v, %v", result, err)
 	}
 }
 
-func TestApplyFlag_DisabledSendsFalse(t *testing.T) {
-	var body map[string]any
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(b, &body)
-		w.WriteHeader(200)
-	}))
-	defer srv.Close()
-
-	p := Provider{BaseURL: srv.URL, Token: "sec", HTTP: srv.Client()}
-	if err := p.ApplyFlag(context.Background(), plugin.FlagChange{Flag: "f", Environment: "staging", Percentage: 0, Disabled: true}); err != nil {
-		t.Fatalf("ApplyFlag: %v", err)
-	}
-	envs, _ := body["environments"].(map[string]any)
-	st, _ := envs["staging"].(map[string]any)
-	if st["enabled"] != false {
-		t.Errorf("enabled = %v, want false", st["enabled"])
-	}
-}
-
-func TestApplyFlag_ServerErrorPropagates(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(403)
-	}))
-	defer srv.Close()
-	p := Provider{BaseURL: srv.URL, Token: "sec", HTTP: srv.Client()}
-	if err := p.ApplyFlag(context.Background(), plugin.FlagChange{Flag: "f", Environment: "p"}); err == nil {
-		t.Fatal("403 must error")
-	}
-}
-
-func TestApplyFlag_RequiresToken(t *testing.T) {
-	p := Provider{BaseURL: "http://x"}
-	if err := p.ApplyFlag(context.Background(), plugin.FlagChange{Flag: "f", Environment: "p"}); err == nil {
-		t.Fatal("missing token must error")
+func TestReviewedPublicationRejection(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusConflict, http.StatusUnprocessableEntity, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, "provider secret", status)
+			}))
+			t.Cleanup(server.Close)
+			p := Provider{BaseURL: server.URL, Token: "fixture", HTTP: server.Client()}
+			result, err := p.ApplyReviewedFlag(t.Context(), plugin.FlagUpdate{
+				Ref:              plugin.FlagRef{Flag: "checkout", Environment: "production"},
+				ExpectedRevision: "sha256:" + strings.Repeat("a", 64),
+				Key:              "sha256:" + strings.Repeat("b", 64),
+			})
+			if status == http.StatusConflict {
+				if err != nil || !result.Conflict || result.Snapshot != nil {
+					t.Fatalf("expected a conditional conflict, got %+v, %v", result, err)
+				}
+			} else if err == nil || strings.Contains(err.Error(), "provider secret") || result.Snapshot != nil || result.Conflict {
+				t.Fatalf("expected a sanitized operation error, got %+v, %v", result, err)
+			}
+		})
 	}
 }
